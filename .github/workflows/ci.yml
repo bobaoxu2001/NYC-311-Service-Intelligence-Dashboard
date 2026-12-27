@@ -1,0 +1,32 @@
+name: NYC 311 ingestion CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONHASHSEED: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install the HTTP client and test tools
+        # These tests use synthetic CSV pages and need no notebook environment.
+        run: python -m pip install "requests>=2.31,<3" "pytest==8.4.2" "pytest-socket==0.7.0"
+      - name: Compile all four processing scripts
+        run: python -m compileall -q scripts tests
+      - name: Verify CSV pagination and failure recovery without downloads
+        run: python -m pytest -q --disable-socket tests
