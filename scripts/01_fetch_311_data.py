@@ -12,11 +12,14 @@ No API key is required. An app token is optional (set SOCRATA_APP_TOKEN env var
 to reduce throttling), but the script works without one.
 """
 
+import csv
+import io
 import os
 import sys
 import time
 from datetime import date
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import requests
 
@@ -108,6 +111,28 @@ def fetch_page(session: requests.Session, where: str, offset: int) -> str:
     raise RuntimeError(f"Failed after {MAX_RETRIES} retries (offset={offset})")
 
 
+def write_pages(session: requests.Session, where: str, output) -> int:
+    """Count logical records, including fields containing embedded newlines."""
+    writer = csv.writer(output)
+    writer.writerow(COLUMNS)
+    offset = 0
+    while True:
+        text = fetch_page(session, where, offset)
+        records = csv.reader(io.StringIO(text, newline=""), strict=True)
+        if next(records, None) != COLUMNS:
+            raise ValueError(f"Missing or unexpected CSV header at offset {offset}")
+        count = 0
+        for row in records:
+            if len(row) != len(COLUMNS) or not row[0].strip():
+                raise ValueError(f"Malformed CSV record at offset {offset + count}")
+            writer.writerow(row)
+            count += 1
+        print(f"  offset {offset:>9,} -> {count:,} rows")
+        offset += count
+        if count < PAGE_SIZE:
+            return offset
+
+
 def fetch_month(session: requests.Session, label: str, win_start: str, win_end: str):
     """Download all pages for one month into a single CSV file."""
     out_path = RAW_DIR / f"311_raw_{label}.csv"
@@ -116,28 +141,12 @@ def fetch_month(session: requests.Session, label: str, win_start: str, win_end: 
         return
 
     where = f"created_date >= '{win_start}' AND created_date < '{win_end}'"
-    offset = 0
-    header_written = False
-    tmp_path = out_path.with_suffix(".csv.part")
-
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        while True:
-            text = fetch_page(session, where, offset)
-            lines = text.splitlines(keepends=True)
-            if not lines:
-                break
-            body = lines[1:]  # strip per-page header
-            if not header_written:
-                f.write(lines[0])
-                header_written = True
-            f.writelines(body)
-            n_rows = len(body)
-            print(f"  {label}: offset {offset:>9,} -> {n_rows:,} rows")
-            offset += PAGE_SIZE
-            if n_rows < PAGE_SIZE:
-                break
-
-    tmp_path.rename(out_path)
+    with TemporaryDirectory(dir=RAW_DIR) as stage:
+        tmp_path = Path(stage) / out_path.name
+        with tmp_path.open("w", encoding="utf-8", newline="") as output:
+            if not write_pages(session, where, output):
+                raise ValueError(f"No service requests returned for {label}")
+        tmp_path.replace(out_path)
     print(f"  {label}: done -> {out_path.name}")
 
 
@@ -146,10 +155,10 @@ def main():
     print(f"Fetching NYC 311 data: {START_DATE[:10]} to {END_DATE[:10]}")
     print(f"Columns: {len(COLUMNS)} | Page size: {PAGE_SIZE:,}\n")
 
-    session = requests.Session()
-    for label, win_start, win_end in month_windows(START_DATE, END_DATE):
-        print(f"Month {label}")
-        fetch_month(session, label, win_start, win_end)
+    with requests.Session() as session:
+        for label, win_start, win_end in month_windows(START_DATE, END_DATE):
+            print(f"Month {label}")
+            fetch_month(session, label, win_start, win_end)
 
     total_bytes = sum(p.stat().st_size for p in RAW_DIR.glob("311_raw_*.csv"))
     print(f"\nAll months complete. Raw size: {total_bytes / 1e6:,.0f} MB")
